@@ -166,3 +166,4 @@ cython_debug/
 #.idea/
 
 *.DS_Store
+/cs336_alignment/model
