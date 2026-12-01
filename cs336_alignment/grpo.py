@@ -114,7 +114,7 @@ def aggregate_loss_across_microbatch( per_token_policy_gradient_loss: torch.Tens
 
     lengths = mask.sum(dim= -1)
     loss_sum = (per_token_policy_gradient_loss * mask).sum(dim=-1)
-    loss_per_seq = loss_sum / lengths
+    loss_per_seq = loss_sum / torch.clamp(lengths,1)
     loss = loss_per_seq.mean(dim=-1)
     return loss
 
@@ -133,21 +133,25 @@ def grpo_train_step(model: PreTrainedModel, tokenizer: PreTrainedTokenizer, opti
                     normalization_constant: int | None = None, ) -> tuple[torch.Tensor, dict[str, torch.Tensor | float]]:
 
     data = tokenize_prompt_and_output(repeated_prompts,rollout_responses,tokenizer)
-    input_ids = data["input_ids"]
-    labels = data["labels"]
-    response_mask = data["response_mask"]
+    input_ids = data["input_ids"].to(device=model.device)
+    labels = data["labels"].to(device=model.device)
+    response_mask = data["response_mask"].to(device=model.device)
     microbatch_size = len(input_ids) // gradient_accumulation_steps
     losses = 0 
-    raw_rewards,_ = compute_rollout_rewards(reward_fn,rollout_responses,repeated_ground_truths)
+    raw_rewards,avg = compute_rollout_rewards(reward_fn,rollout_responses,repeated_ground_truths)
     raw_rewards_or_advantages,_ = compute_group_normalized_rewards(raw_rewards,group_size,baseline,advantage_eps,
                                                                 advantage_normalizer)
+    raw_rewards_or_advantages = raw_rewards_or_advantages.to(device=model.device)
+    entropy_sum = response_token_count = 0
     for i in range(0, len(input_ids), microbatch_size):  
         inputs_microbatch = input_ids[i:i+microbatch_size]
         labels_microbatch = labels[i:i+microbatch_size]
 
-        log_probs = get_response_log_probs(model,inputs_microbatch,labels_microbatch,)["log_probs"]
-        
-        per_token_policy_gradient_loss,_ = compute_policy_gradient_loss(raw_rewards_or_advantages[i:i+microbatch_size],log_probs,
+        log_probs = get_response_log_probs(model,inputs_microbatch,labels_microbatch,True)
+        entropy = log_probs["token_entropy"].detach().masked_select(response_mask[i:i+microbatch_size])
+        response_token_count += entropy.numel()
+        entropy_sum += entropy.sum()
+        per_token_policy_gradient_loss,_ = compute_policy_gradient_loss(raw_rewards_or_advantages[i:i+microbatch_size],log_probs["log_probs"],
                                                                         importance_reweighting_method,old_log_probs,cliprange
                                                                         ,response_mask[i:i+microbatch_size])
         loss = aggregate_loss_across_microbatch(per_token_policy_gradient_loss,response_mask[i:i+microbatch_size]
@@ -155,8 +159,10 @@ def grpo_train_step(model: PreTrainedModel, tokenizer: PreTrainedTokenizer, opti
         losses = losses + loss 
         loss.backward()
 
+    token_entropy = entropy_sum/response_token_count
+
     if max_grad_norm:
         grad_norm = clip_grad_norm_(model.parameters(),max_grad_norm)
     optimizer.step()
     optimizer.zero_grad()
-    return losses,{"grad_norm":grad_norm}
+    return losses,{"grad_norm":grad_norm,"token_entropy":token_entropy,"avg_rewards":avg}
