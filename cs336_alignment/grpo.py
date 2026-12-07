@@ -86,6 +86,10 @@ def compute_group_normalized_rewards( raw_rewards: torch.Tensor, group_size: int
     if advantage_normalizer =="std":
         group_std = torch.std(raw_reward,-1,keepdim=True)
         raw_reward = raw_reward/(group_std + advantage_eps)
+    elif advantage_normalizer =="none":
+        pass
+    else:
+        raw_reward = raw_reward/(group_mean + advantage_eps)
 
     rewards_mean = float(raw_rewards.mean().item())
     rewards_std = float(raw_rewards.std().item())
@@ -111,11 +115,13 @@ def compute_policy_gradient_loss(raw_rewards_or_advantages: torch.Tensor, policy
 def aggregate_loss_across_microbatch( per_token_policy_gradient_loss: torch.Tensor, mask: torch.Tensor,
                                       loss_normalization: Literal["sequence", "constant"] = "sequence", 
                                       normalization_constant: int | None = None, ) -> torch.Tensor:
-
-    lengths = mask.sum(dim= -1)
     loss_sum = (per_token_policy_gradient_loss * mask).sum(dim=-1)
-    loss_per_seq = loss_sum / torch.clamp(lengths,1)
-    loss = loss_per_seq.mean(dim=-1)
+    if loss_normalization =="sequence":
+        lengths = mask.sum(dim= -1)
+        loss_per_seq = loss_sum / torch.clamp(lengths,1)
+        loss = loss_per_seq.mean(dim=-1)
+    else:
+        loss = loss_sum.sum()/normalization_constant
     return loss
 
 def grpo_train_step(model: PreTrainedModel, tokenizer: PreTrainedTokenizer, optimizer: Optimizer, 
@@ -137,10 +143,18 @@ def grpo_train_step(model: PreTrainedModel, tokenizer: PreTrainedTokenizer, opti
     labels = data["labels"].to(device=model.device)
     response_mask = data["response_mask"].to(device=model.device)
     microbatch_size = len(input_ids) // gradient_accumulation_steps
-    losses = 0 
+    losses = torch.zeros((),device=model.device)
     raw_rewards,avg = compute_rollout_rewards(reward_fn,rollout_responses,repeated_ground_truths)
     raw_rewards_or_advantages,_ = compute_group_normalized_rewards(raw_rewards,group_size,baseline,advantage_eps,
                                                                 advantage_normalizer)
+
+    origin_batch_size = len(input_ids)
+    keep =  raw_rewards_or_advantages!=0
+    input_ids = input_ids[keep]
+    labels = labels[keep]
+    response_mask = response_mask[keep]
+    raw_rewards_or_advantages = raw_rewards_or_advantages[keep]
+
     raw_rewards_or_advantages = raw_rewards_or_advantages.to(device=model.device)
     entropy_sum = response_token_count = 0
     for i in range(0, len(input_ids), microbatch_size):  
@@ -155,14 +169,21 @@ def grpo_train_step(model: PreTrainedModel, tokenizer: PreTrainedTokenizer, opti
                                                                         importance_reweighting_method,old_log_probs,cliprange
                                                                         ,response_mask[i:i+microbatch_size])
         loss = aggregate_loss_across_microbatch(per_token_policy_gradient_loss,response_mask[i:i+microbatch_size]
-                                                ,loss_normalization,normalization_constant) * (len(inputs_microbatch) / len(input_ids))
+                                                ,loss_normalization,normalization_constant)
+        if loss_normalization =="sequence":
+            loss =loss * (len(inputs_microbatch) / origin_batch_size)
         losses = losses + loss 
         loss.backward()
+    if response_token_count > 0:
+        token_entropy = entropy_sum / response_token_count
 
-    token_entropy = entropy_sum/response_token_count
-
-    if max_grad_norm:
-        grad_norm = clip_grad_norm_(model.parameters(),max_grad_norm)
-    optimizer.step()
-    optimizer.zero_grad()
-    return losses,{"grad_norm":grad_norm,"token_entropy":token_entropy,"avg_rewards":avg}
+        if max_grad_norm:
+            grad_norm = clip_grad_norm_(model.parameters(),max_grad_norm)
+        optimizer.step()
+        optimizer.zero_grad()
+        return losses,{"grad_norm":grad_norm,"token_entropy":token_entropy,"avg_rewards":avg}
+    else:
+        token_entropy = torch.tensor(float("nan"), device=model.device)
+        zero = torch.zeros((), device=model.device)
+        optimizer.zero_grad()
+        return zero, {"grad_norm": zero, "token_entropy": token_entropy, "avg_rewards": avg}

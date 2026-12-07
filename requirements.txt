@@ -1,0 +1,19 @@
+# GRPO training on Linux x86_64 with CPython 3.12.
+# Use the CUDA 12.9 build and a prebuilt vLLM wheel.
+--find-links https://download.pytorch.org/whl/cu129/torch/
+--only-binary=vllm
+
+# Policy training and vLLM generation
+torch==2.10.0+cu129
+transformers==5.7.0
+accelerate==1.6.0
+vllm==0.19.1
+flash-attn @ https://ghfast.top/https://github.com/lesj0610/flash-attention/releases/download/v2.8.3-cu12-torch2.10-cp312/flash_attn-2.8.3%2Bcu12torch2.10cxx11abiTRUE-cp312-cp312-linux_x86_64.whl#sha256=d4a497a7bd837bf47f7a8f6a7aa6887695f2ea819fa597f307552552018ee9d7
+
+# Math answer grading
+math-verify[antlr4-13-2]==0.7.0
+pylatexenc==2.10
+
+# Training metrics and generated samples
+wandb==0.26.1
+swanlab==0.10.6
