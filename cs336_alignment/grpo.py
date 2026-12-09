@@ -46,21 +46,21 @@ def tokenize_prompt_and_output(
     }
 
 
-def get_response_log_probs( model: PreTrainedModel, input_ids: torch.Tensor,
-                            labels: torch.Tensor, return_token_entropy: bool = False, ) -> dict[str, torch.Tensor]:
-    logits = model(input_ids).logits
-    log_prob = log_softmax(logits, dim=-1)
-    log_probs = torch.gather(log_prob,-1,labels.unsqueeze(-1)).squeeze(dim=-1)
+def get_response_log_probs(
+    model: PreTrainedModel, input_ids: torch.Tensor, labels: torch.Tensor,
+    return_token_entropy: bool = False, *, detach_entropy: bool = False,
+) -> dict[str, torch.Tensor]:
+    log_prob = log_softmax(model(input_ids).logits, dim=-1)
+    result = {"log_probs": log_prob.gather(-1, labels.unsqueeze(-1)).squeeze(-1)}
     if return_token_entropy:
-        probs = log_prob.exp()
-        token_entropy = - (probs * log_prob).sum(-1)
-        return {
-            "log_probs":log_probs,
-            "token_entropy":token_entropy
-        }
-    return {
-        "log_probs":log_probs,
-    }
+        # 训练只记录熵，在 exp 前就断开梯度。策略损失仍使用上面带梯度的 log_probs。
+        entropy_log_prob = log_prob.detach() if detach_entropy else log_prob
+        # 每次只为 64 个 token 建立词表大小的临时张量，各位置的熵可以独立计算。
+        entropies = []
+        for rows in entropy_log_prob.flatten(0, 1).split(64):
+            entropies.append(-(rows.exp() * rows).sum(dim=-1))
+        result["token_entropy"] = torch.cat(entropies).reshape_as(labels)
+    return result
 
 def compute_rollout_rewards(  reward_fn: Callable[[str, str], dict[str, float]], 
                             rollout_responses: list[str], repeated_ground_truths: list[str], ) -> tuple[torch.Tensor, dict[str, float]]:
@@ -107,9 +107,31 @@ def compute_policy_gradient_loss(raw_rewards_or_advantages: torch.Tensor, policy
                                  importance_reweighting_method: Literal["none", "noclip", "grpo", "gspo"] = "none",
                                    old_log_probs: torch.Tensor | None = None, cliprange: float | None = None, 
                                    response_mask: torch.Tensor | None = None, ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    raw_rewards_or_advantages = raw_rewards_or_advantages.reshape(-1,1)
-    loss = - raw_rewards_or_advantages * policy_log_probs
-    return (loss,{})
+    advantages = raw_rewards_or_advantages.reshape(-1, 1)
+    if importance_reweighting_method == "none":
+        return -advantages * policy_log_probs, {}
+
+    # GSPO 的 3e-4 裁剪范围在 1 附近需要 float32 精度。
+    if policy_log_probs.dtype in (torch.float16, torch.bfloat16):
+        policy_log_probs = policy_log_probs.float()
+    log_ratio = policy_log_probs - old_log_probs.detach()
+    if importance_reweighting_method == "noclip":
+        return -advantages * log_ratio.exp(), {}
+
+    valid = response_mask
+    if importance_reweighting_method == "gspo":
+        lengths = response_mask.sum(dim=-1, keepdim=True)
+        log_ratio = log_ratio.masked_fill(~response_mask.bool(), 0).sum(dim=-1, keepdim=True) / lengths.clamp_min(1)
+        valid = lengths > 0
+    ratio = log_ratio.exp()
+    objective = advantages * ratio
+    clipped_objective = advantages * ratio.clamp(1 - cliprange, 1 + cliprange)
+    loss = -torch.minimum(objective, clipped_objective)
+    # 统计裁剪实际改变目标的位置。GRPO 按回答 token 计，GSPO 按回答计。
+    clipped = objective > clipped_objective
+    if valid is not None:
+        clipped = clipped & valid.bool()
+    return loss.expand_as(policy_log_probs), {"clip_count": clipped.sum()}
 
 
 def aggregate_loss_across_microbatch( per_token_policy_gradient_loss: torch.Tensor, mask: torch.Tensor,
@@ -142,15 +164,20 @@ def grpo_train_step(model: PreTrainedModel, tokenizer: PreTrainedTokenizer, opti
     input_ids = data["input_ids"].to(device=model.device)
     labels = data["labels"].to(device=model.device)
     response_mask = data["response_mask"].to(device=model.device)
-    microbatch_size = len(input_ids) // gradient_accumulation_steps
+    microbatch_size = max(1, len(input_ids) // gradient_accumulation_steps)
     losses = torch.zeros((),device=model.device)
     raw_rewards,avg = compute_rollout_rewards(reward_fn,rollout_responses,repeated_ground_truths)
     raw_rewards_or_advantages,_ = compute_group_normalized_rewards(raw_rewards,group_size,baseline,advantage_eps,
                                                                 advantage_normalizer)
 
     origin_batch_size = len(input_ids)
+    # 零 advantage 的样本也计入分母，但不会触发裁剪。
+    clip_total = response_mask.any(dim=-1).sum() if importance_reweighting_method == "gspo" else response_mask.sum()
+    clip_count = 0
     keep =  raw_rewards_or_advantages!=0
     input_ids = input_ids[keep]
+    if old_log_probs is not None:
+        old_log_probs = old_log_probs.detach()[keep].to(model.device)
     labels = labels[keep]
     response_mask = response_mask[keep]
     raw_rewards_or_advantages = raw_rewards_or_advantages[keep]
@@ -160,30 +187,36 @@ def grpo_train_step(model: PreTrainedModel, tokenizer: PreTrainedTokenizer, opti
     for i in range(0, len(input_ids), microbatch_size):  
         inputs_microbatch = input_ids[i:i+microbatch_size]
         labels_microbatch = labels[i:i+microbatch_size]
+        old_micro = None
+        if old_log_probs is not None:
+            old_micro = old_log_probs[i:i + microbatch_size]
 
-        log_probs = get_response_log_probs(model,inputs_microbatch,labels_microbatch,True)
-        entropy = log_probs["token_entropy"].detach().masked_select(response_mask[i:i+microbatch_size])
+        log_probs = get_response_log_probs(
+            model, inputs_microbatch, labels_microbatch, return_token_entropy=True, detach_entropy=True,
+        )
+        entropy = log_probs["token_entropy"].masked_select(response_mask[i:i+microbatch_size])
         response_token_count += entropy.numel()
         entropy_sum += entropy.sum()
-        per_token_policy_gradient_loss,_ = compute_policy_gradient_loss(raw_rewards_or_advantages[i:i+microbatch_size],log_probs["log_probs"],
-                                                                        importance_reweighting_method,old_log_probs,cliprange
-                                                                        ,response_mask[i:i+microbatch_size])
+        per_token_policy_gradient_loss, loss_metadata = compute_policy_gradient_loss(
+            raw_rewards_or_advantages[i:i+microbatch_size], log_probs["log_probs"],
+            importance_reweighting_method, old_micro, cliprange, response_mask[i:i+microbatch_size],
+        )
+        clip_count += loss_metadata.get("clip_count", 0)
         loss = aggregate_loss_across_microbatch(per_token_policy_gradient_loss,response_mask[i:i+microbatch_size]
                                                 ,loss_normalization,normalization_constant)
         if loss_normalization =="sequence":
             loss =loss * (len(inputs_microbatch) / origin_batch_size)
-        losses = losses + loss 
+        losses = losses + loss.detach()
         loss.backward()
     if response_token_count > 0:
         token_entropy = entropy_sum / response_token_count
-
-        if max_grad_norm:
-            grad_norm = clip_grad_norm_(model.parameters(),max_grad_norm)
+        grad_norm = clip_grad_norm_(model.parameters(), max_grad_norm if max_grad_norm is not None else float("inf"))
         optimizer.step()
-        optimizer.zero_grad()
-        return losses,{"grad_norm":grad_norm,"token_entropy":token_entropy,"avg_rewards":avg}
     else:
         token_entropy = torch.tensor(float("nan"), device=model.device)
-        zero = torch.zeros((), device=model.device)
-        optimizer.zero_grad()
-        return zero, {"grad_norm": zero, "token_entropy": token_entropy, "avg_rewards": avg}
+        losses = grad_norm = torch.zeros((), device=model.device)
+    optimizer.zero_grad()
+    return losses, {
+        "grad_norm": grad_norm, "token_entropy": token_entropy, "avg_rewards": avg,
+        "clip_fraction": clip_count / clip_total.clamp_min(1),
+    }
